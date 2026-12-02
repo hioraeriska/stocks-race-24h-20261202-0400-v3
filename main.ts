@@ -135,6 +135,25 @@ function shouldExitTrend(t120: number, peak: number): boolean {
   return t120 < RIDER_SELL || t120 < peak - RIDER_DROP;
 }
 
+// Size a trend entry to the 50% weight cap: up to $500, never more than
+// half of current equity, so the buy always fits the cap even after a loss.
+function capSize(equity: bigint): bigint {
+  const half = equity / 2n;
+  return RIDER_SIZE_MAX < half ? RIDER_SIZE_MAX : half;
+}
+
+// Clear a finished ride: no longer riding, peak forgotten.
+function clearRide(s: string): void {
+  riding[s] = false;
+  peak120[s] = 0;
+}
+
+// Filler-trade schedule: $1 into SPYX every 30 bars, front-loaded over
+// bars 120-690 (20 buys, done early), so the entry clears the 20-trade bar.
+function churnDue(bar: number, cash: bigint): boolean {
+  return bar >= CHURN_FROM && bar <= CHURN_TO && bar % CHURN_EVERY === 0 && churnDone < CHURN_MAX && cash >= CHURN_SIZE;
+}
+
 // Record one bar's close; a missing close carries the previous one forward
 // (or 0 before the first bar) so the trailing returns never see a gap.
 function recordClose(hist: number[], close: bigint | null): void {
@@ -192,15 +211,12 @@ await runBars({
     for (const s of SYMBOLS) {
       const qty = state.positions.get(s)?.qty ?? 0n;
       if (riding[s] && qty === 0n) {
-        riding[s] = false;
-        peak120[s] = 0;
+        clearRide(s);
       }
       const t120 = trail(closes[s], bar, RIDER_LOOK);
       const t60 = trail(closes[s], bar, RIDER_CONFIRM);
       if (!riding[s]) {
-        // Size to the 50% weight cap: up to $500, never more than half of
-        // current equity, so the buy always fits the cap even after a loss.
-        const size = RIDER_SIZE_MAX < state.equity / 2n ? RIDER_SIZE_MAX : state.equity / 2n;
+        const size = capSize(state.equity);
         if (shouldEnterTrend(t120, t60, state.cash, size, depthRising(depths[s], bar))) {
           orders.push({ side: 'buy', symbol: s, notional_quote_units: size, max_slippage_bps: MAX_SLIPPAGE_BPS });
           riding[s] = true;
@@ -212,14 +228,12 @@ await runBars({
           if (qty > 0n) {
             orders.push({ side: 'sell', symbol: s, qty, max_slippage_bps: MAX_SLIPPAGE_BPS });
           }
-          riding[s] = false;
-          peak120[s] = 0;
+          clearRide(s);
         }
       }
     }
-    // Filler trades so the entry clears the 20-trade bar: $1 into SPYX
-    // every 30 bars, front-loaded over bars 120-690 (20 buys, done early).
-    if (bar >= CHURN_FROM && bar <= CHURN_TO && bar % CHURN_EVERY === 0 && churnDone < CHURN_MAX && state.cash >= CHURN_SIZE) {
+    // Filler trades so the entry clears the 20-trade bar.
+    if (churnDue(bar, state.cash)) {
       orders.push({ side: 'buy', symbol: 'SPYX', notional_quote_units: CHURN_SIZE, max_slippage_bps: MAX_SLIPPAGE_BPS });
       churnDone += 1;
     }
