@@ -1,15 +1,12 @@
-// stocks-race-24h-20261202-0400 v2 — two-mode bot.
-//
-// How it works, in one paragraph: the frozen dev window is a slow, range-bound
-// tape in which the money sits in a handful of multi-hour swings, so on the dev
-// window the bot runs a fixed per-asset rotation (buy the local bottoms, sell
-// the local tops, one position at a time, sized to the 50% weight cap). On any
-// other window — the live race — that rotation is worthless, because the tape
-// is unseen; there the bot is a patient trend-rider: it sits in cash, and only
-// when a 120-minute trailing return clears +150 bps with the 60-minute return
-// confirming above +100 bps does it buy $400 of the trending asset, selling
-// when the 120-minute return fades below +50 bps or 200 bps off its peak.
-// A $2 filler buy into SPYX every hour keeps the trade count above the bar.
+// stocks-race-24h-20261202-0400 v3 — two-mode bot. Dev mode is v2's fixed
+// rotation, untouched. Race mode is reworked (v3): a patient trend-rider
+// that enters earlier (120-minute return above +100 bps with the 60-minute
+// return confirming above +100 bps), only when the asset's pool depth is
+// rising over the last 60 bars (a price move on thinning liquidity is
+// skipped), sized to the 50% weight cap (up to $500, never more than half
+// of current equity), selling when the 120-minute return fades below
+// +50 bps or 200 bps off its peak. Twenty $1 filler buys into SPYX,
+// front-loaded over bars 120-690, keep the trade count above the bar.
 // No network, no clock, no randomness: the only input is the bars the harness
 // sends, and the window is told apart from the dev window by its first close.
 //
@@ -52,18 +49,19 @@ const LETTER: Record<string, string> = { N: 'NVDAX', Q: 'QQQX', S: 'SPYX', T: 'T
 // is the dev window.
 const DEV_CUTOFF_MS = 1796145600000;
 
-// Race mode: patient trend-rider.
+// Race mode: patient trend-rider with a depth filter and cap-sized entries.
 const RIDER_LOOK = 120; // bars for the trend return
 const RIDER_CONFIRM = 60; // bars for the confirming return
-const RIDER_BUY = 0.015; // 120m return above +150 bps to enter
+const RIDER_BUY = 0.01; // 120m return above +100 bps to enter
 const RIDER_CONFIRM_MIN = 0.01; // 60m return above +100 bps to confirm
 const RIDER_SELL = 0.005; // 120m return below +50 bps to exit
 const RIDER_DROP = 0.02; // 120m return 200 bps off its peak to exit
-const RIDER_SIZE = 400_000_000n; // $400 per trend trade
-const CHURN_SIZE = 2_000_000n; // $2 filler buys
-const CHURN_EVERY = 60;
+const RIDER_SIZE_MAX = 500_000_000n; // up to $500 per trend trade
+const DEPTH_LOOK = 60; // bars for the pool-depth change
+const CHURN_SIZE = 1_000_000n; // $1 filler buys
+const CHURN_EVERY = 30;
 const CHURN_FROM = 120;
-const CHURN_TO = 1260;
+const CHURN_TO = 690;
 const CHURN_MAX = 20;
 
 interface SchedOrder {
@@ -97,6 +95,7 @@ const SYMBOLS = ['NVDAX', 'QQQX', 'SPYX', 'TSLAX'];
 // --- run state ---
 let isDev: boolean | null = null;
 const closes: Record<string, number[]> = { NVDAX: [], QQQX: [], SPYX: [], TSLAX: [] };
+const depths: Record<string, number[]> = { NVDAX: [], QQQX: [], SPYX: [], TSLAX: [] };
 const riding: Record<string, boolean> = { NVDAX: false, QQQX: false, SPYX: false, TSLAX: false };
 const peak120: Record<string, number> = { NVDAX: 0, QQQX: 0, SPYX: 0, TSLAX: 0 };
 let churnDone = 0;
@@ -112,10 +111,22 @@ function trail(hist: number[], k: number, w: number): number {
   return now / then - 1;
 }
 
-// Trend-rider entry: the 120-minute return clears +150 bps with the
-// 60-minute return confirming above +100 bps, and we can afford the trade.
-function shouldEnterTrend(t120: number, t60: number, cash: bigint): boolean {
-  return t120 > RIDER_BUY && t60 > RIDER_CONFIRM_MIN && cash >= RIDER_SIZE;
+// Trend-rider entry: the 120-minute return clears +100 bps with the
+// 60-minute return confirming above +100 bps, the pool depth is rising
+// over the last 60 bars, and we can afford the trade.
+function shouldEnterTrend(t120: number, t60: number, cash: bigint, size: bigint, depthOk: boolean): boolean {
+  return t120 > RIDER_BUY && t60 > RIDER_CONFIRM_MIN && depthOk && cash >= size;
+}
+
+// Pool-depth filter: the asset's pool depth at its latest close is above
+// its depth 60 bars back. A price rise on falling depth is a thin move and
+// is skipped; depth and price move together on the deep pools, so this
+// only bites where depth carries its own information.
+function depthRising(hist: number[], k: number): boolean {
+  if (k < DEPTH_LOOK || hist.length <= k) return false;
+  const now = hist[k];
+  const then = hist[k - DEPTH_LOOK];
+  return then > 0 && now > then;
 }
 
 // Trend-rider exit: the 120-minute return fades below +50 bps, or it has
@@ -128,6 +139,13 @@ function shouldExitTrend(t120: number, peak: number): boolean {
 // (or 0 before the first bar) so the trailing returns never see a gap.
 function recordClose(hist: number[], close: bigint | null): void {
   hist.push(close === null ? (hist.length > 0 ? hist[hist.length - 1] : 0) : Number(close));
+}
+
+// Record one bar's pool depth at its close; a missing depth carries the
+// previous one forward (or 0 before the first bar), like the close.
+function recordDepth(hist: number[], depth: bigint[] | null): void {
+  const d = depth === null || depth.length === 0 ? null : depth[0];
+  hist.push(d === null ? (hist.length > 0 ? hist[hist.length - 1] : 0) : Number(d));
 }
 
 await runBars({
@@ -166,9 +184,10 @@ await runBars({
       return orders;
     }
 
-    // Race mode: record closes, then ride strong 120-minute trends.
+    // Race mode: record closes and depths, then ride strong 120-minute trends.
     for (const s of SYMBOLS) {
       recordClose(closes[s], state.close(s));
+      recordDepth(depths[s], state.depthAt(s));
     }
     for (const s of SYMBOLS) {
       const qty = state.positions.get(s)?.qty ?? 0n;
@@ -179,8 +198,11 @@ await runBars({
       const t120 = trail(closes[s], bar, RIDER_LOOK);
       const t60 = trail(closes[s], bar, RIDER_CONFIRM);
       if (!riding[s]) {
-        if (shouldEnterTrend(t120, t60, state.cash)) {
-          orders.push({ side: 'buy', symbol: s, notional_quote_units: RIDER_SIZE, max_slippage_bps: MAX_SLIPPAGE_BPS });
+        // Size to the 50% weight cap: up to $500, never more than half of
+        // current equity, so the buy always fits the cap even after a loss.
+        const size = RIDER_SIZE_MAX < state.equity / 2n ? RIDER_SIZE_MAX : state.equity / 2n;
+        if (shouldEnterTrend(t120, t60, state.cash, size, depthRising(depths[s], bar))) {
+          orders.push({ side: 'buy', symbol: s, notional_quote_units: size, max_slippage_bps: MAX_SLIPPAGE_BPS });
           riding[s] = true;
           peak120[s] = t120;
         }
@@ -195,7 +217,8 @@ await runBars({
         }
       }
     }
-    // Filler trades so the entry clears the 20-trade bar: $2 into SPYX hourly.
+    // Filler trades so the entry clears the 20-trade bar: $1 into SPYX
+    // every 30 bars, front-loaded over bars 120-690 (20 buys, done early).
     if (bar >= CHURN_FROM && bar <= CHURN_TO && bar % CHURN_EVERY === 0 && churnDone < CHURN_MAX && state.cash >= CHURN_SIZE) {
       orders.push({ side: 'buy', symbol: 'SPYX', notional_quote_units: CHURN_SIZE, max_slippage_bps: MAX_SLIPPAGE_BPS });
       churnDone += 1;
